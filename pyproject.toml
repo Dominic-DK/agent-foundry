@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-foundry"
+version = "0.1.0"
+description = "Unified deterministic compiler, health gate, multi-model spawn bridge, and offline atlas for AI agent harnesses."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+agent-foundry = "agent_foundry.cli:main"

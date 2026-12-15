@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+_workspace/
+.DS_Store
+
+# Local scan snapshots & raw patches (keep locally, never commit)
+benchmarks/**/before/
+benchmarks/**/after/
+benchmarks/**/initial_sample_prescription.md
