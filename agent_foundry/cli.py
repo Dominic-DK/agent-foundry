@@ -12,6 +12,7 @@ from typing import Any
 from .blueprint import BlueprintValidationError, load_and_validate_blueprint
 from .compiler import materialize_modules
 from .doctor_gate import check_plan_ready, inspect_workspace_agents
+from .evolve import analyze_run_for_evolution, apply_evolution_to_plan, render_evolution_md
 from .planner import plan_from_intent
 from .registry import discover_modules, promote_module
 from .runner import execute_plan
@@ -147,6 +148,37 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_evolve(args: argparse.Namespace) -> int:
+    run_dir = Path(args.run_dir)
+    summary_path = run_dir / "run_summary.json"
+    if not run_dir.is_dir():
+        print(f"[진화 오류] 실행 폴더가 없습니다: {run_dir}", file=sys.stderr)
+        return 2
+    if not summary_path.is_file():
+        print(f"[진화 오류] run_summary.json이 없습니다: {summary_path}", file=sys.stderr)
+        return 2
+    report = analyze_run_for_evolution(run_dir)
+    if args.apply_to:
+        try:
+            added = apply_evolution_to_plan(args.apply_to, report["proposals"])
+        except (OSError, ValueError) as exc:
+            print(f"[진화 오류] 플랜 적용 실패: {exc}", file=sys.stderr)
+            return 2
+        report["applied_proposals"] = added
+    output = json.dumps(report, indent=2, ensure_ascii=False) + "\n" if args.json else render_evolution_md(report)
+    if args.out:
+        out_path = Path(args.out)
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(output, encoding="utf-8")
+        except OSError as exc:
+            print(f"[진화 오류] 결과 저장 실패: {exc}", file=sys.stderr)
+            return 2
+    else:
+        print(output, end="")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="agent-foundry",
@@ -194,6 +226,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--workspace", default=".", help="대상 작업 폴더")
     p_st.add_argument("--ledger", default=None, help="실사용 검증용 ledger.jsonl")
     p_st.set_defaults(func=cmd_status)
+
+    p_evolve = sub.add_parser("evolve", help="실행 기록을 분석해 반복 결함과 진화 원칙을 정리")
+    p_evolve.add_argument("run_dir", help="run_summary.json과 runs/ 결과가 있는 실행 폴더")
+    p_evolve.add_argument("--apply-to", default=None, help="진화 제안을 추가할 플랜 JSON")
+    p_evolve.add_argument("--out", default=None, help="결과 저장 경로")
+    p_evolve.add_argument("--json", action="store_true", help="JSON 형식으로 출력")
+    p_evolve.set_defaults(func=cmd_evolve)
 
     return p
 

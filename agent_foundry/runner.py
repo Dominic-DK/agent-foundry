@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import datetime as dt
 import json
+import logging
 import subprocess
 import sys
 import time
@@ -14,6 +15,23 @@ from typing import Any
 from .assembler_bridge import DEFAULT_ASSEMBLE_SCRIPT, _render_six_field_packet
 from .doctor_gate import check_plan_ready
 from .registry import DEFAULT_LIBRARY_ROOT, resolve_skill_file
+from .telemetry import new_trace_id, record_audit_event
+
+logger = logging.getLogger("agent_foundry.runner")
+
+
+def _record_run_event(
+    audit_log_path: Path,
+    trace_id: str,
+    event: str,
+    **fields: Any,
+) -> dict[str, Any]:
+    record = record_audit_event(audit_log_path, trace_id, event, **fields)
+    logger.info(
+        "run event",
+        extra={"event": event, "trace_id": trace_id, "telemetry_fields": fields},
+    )
+    return record
 
 
 def _load_json_if_exists(path: Path) -> dict[str, Any] | None:
@@ -132,7 +150,8 @@ def _extract_critic_findings(critic_dir: Path) -> str:
         if isinstance(f, dict):
             lines.append(
                 f"- [{f.get('severity', 'major')}] {f.get('file', '?')}:{f.get('line', '?')} — "
-                f"{f.get('evidence', '')} | Fix: {f.get('fix', '')}"
+                f"{f.get('title', '')}: {f.get('evidence', '')} | "
+                f"Fix: {f.get('recommendation', f.get('fix', ''))}"
             )
     if len(lines) == 1:
         lines.append("- Gate failed. Re-check all requirements, verification tests, and edge cases.")
@@ -152,6 +171,8 @@ def _spawn_one_agent(
     assemble_script: Path,
     library_root: Path,
     dry_run: bool,
+    audit_log_path: Path | None = None,
+    trace_id: str | None = None,
 ) -> dict[str, Any]:
     aid = agent["id"]
     suffix = f"_retry{attempt}" if attempt > 0 else ""
@@ -212,9 +233,24 @@ def _spawn_one_agent(
         }
 
     timeout_sec = int(agent["bounds"].get("timeout_sec") or 480)
-    res = _run_subprocess(cmd, timeout_sec)
+    if audit_log_path is not None and trace_id is not None:
+        _record_run_event(
+            audit_log_path, trace_id, "agent_spawned",
+            agent_id=aid, stage_id=stage["id"], attempt=attempt,
+            status="started", output_dir=str(out_dir),
+        )
+    try:
+        res = _run_subprocess(cmd, timeout_sec)
+    except BaseException as exc:
+        if audit_log_path is not None and trace_id is not None:
+            _record_run_event(
+                audit_log_path, trace_id, "agent_finished",
+                agent_id=aid, stage_id=stage["id"], attempt=attempt,
+                status="interrupted", error_type=type(exc).__name__,
+            )
+        raise
     rep = _load_json_if_exists(out_dir / "report.json") or {}
-    return {
+    result = {
         "agent_id": aid,
         "stage_id": stage["id"],
         "attempt": attempt,
@@ -230,6 +266,13 @@ def _spawn_one_agent(
         "applied_files": rep.get("applied_files") or [],
         "stderr": res["stderr"].strip()[:400],
     }
+    if audit_log_path is not None and trace_id is not None:
+        _record_run_event(
+            audit_log_path, trace_id, "agent_finished",
+            agent_id=aid, stage_id=stage["id"], attempt=attempt,
+            status=result["status"], returncode=result["returncode"],
+        )
+    return result
 
 
 def _run_gate(assemble_script: Path, builder_dir: Path, critic_dir: Path, *, dry_run: bool) -> dict[str, Any]:
@@ -259,7 +302,7 @@ def _run_gate(assemble_script: Path, builder_dir: Path, critic_dir: Path, *, dry
     }
 
 
-def execute_plan(
+def _execute_plan(
     plan: dict[str, Any],
     workspace_root: str | Path,
     run_dir: str | Path,
@@ -268,25 +311,47 @@ def execute_plan(
     max_retries: int = 1,
     assemble_script: Path = DEFAULT_ASSEMBLE_SCRIPT,
     library_root: Path | None = None,
+    _trace_id: str | None = None,
 ) -> dict[str, Any]:
     """Run pre-spawn doctor gate, execute all stages via assemble.py, and run critique-fix retry loop."""
     ws = Path(workspace_root).resolve()
     rdir = Path(run_dir).resolve()
     rdir.mkdir(parents=True, exist_ok=True)
+    trace_id = _trace_id or new_trace_id()
+    audit_log_path = rdir / "audit.log"
     lib = library_root or DEFAULT_LIBRARY_ROOT
 
+    _record_run_event(
+        audit_log_path,
+        trace_id,
+        "run_started",
+        workspace=str(ws),
+        run_dir=str(rdir),
+        dry_run=dry_run,
+    )
+
     audit = check_plan_ready(plan)
+    _record_run_event(
+        audit_log_path,
+        trace_id,
+        "gate_evaluated",
+        gate="doctor",
+        passed=bool(audit["gate_passed"]),
+    )
     if not audit["gate_passed"]:
         summary = {
             "status": "blocked_by_doctor_gate",
             "started_at": dt.datetime.now(tz=dt.timezone.utc).isoformat(),
             "workspace": str(ws),
             "run_dir": str(rdir),
+            "trace_id": trace_id,
+            "audit_log": str(audit_log_path),
             "audit": audit,
             "executions": [],
             "gates": [],
         }
         (rdir / "run_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _record_run_event(audit_log_path, trace_id, "run_finished", status=summary["status"])
         return summary
 
     agents_by_id = {a["id"]: a for a in plan["agents"]}
@@ -320,6 +385,8 @@ def execute_plan(
                         assemble_script=assemble_script,
                         library_root=lib,
                         dry_run=dry_run,
+                        audit_log_path=audit_log_path,
+                        trace_id=trace_id,
                     )
                     for ag in st_agents
                 ]
@@ -338,12 +405,21 @@ def execute_plan(
                     assemble_script=assemble_script,
                     library_root=lib,
                     dry_run=dry_run,
+                    audit_log_path=audit_log_path,
+                    trace_id=trace_id,
                 )
                 for ag in st_agents
             ]
 
         for r in stage_results:
             executions.append(r)
+            if dry_run:
+                _record_run_event(
+                    audit_log_path, trace_id, "agent_spawned",
+                    agent_id=r["agent_id"], stage_id=r["stage_id"],
+                    attempt=r["attempt"], status=r["status"],
+                    returncode=r["returncode"],
+                )
             ag = agents_by_id[r["agent_id"]]
             if ag["mode"] == "write":
                 builder_dirs[ag["id"]] = Path(r["output_dir"])
@@ -362,10 +438,28 @@ def execute_plan(
         b_dir = builder_dirs[target_id]
         c_dir = critic_dirs[ag["id"]]
         g_res = _run_gate(assemble_script, b_dir, c_dir, dry_run=dry_run)
+        _record_run_event(
+            audit_log_path,
+            trace_id,
+            "gate_evaluated",
+            gate="critic",
+            builder=target_id,
+            critic=ag["id"],
+            passed=bool(g_res["passed"]),
+            attempt=0,
+        )
         attempt = 0
 
         while not dry_run and not g_res["passed"] and attempt < max_retries:
             attempt += 1
+            _record_run_event(
+                audit_log_path,
+                trace_id,
+                "retry_triggered",
+                builder=target_id,
+                critic=ag["id"],
+                attempt=attempt,
+            )
             feedback = _extract_critic_findings(c_dir)
             builder_ag = agents_by_id[target_id]
             b_retry = _spawn_one_agent(
@@ -380,6 +474,8 @@ def execute_plan(
                 assemble_script=assemble_script,
                 library_root=lib,
                 dry_run=False,
+                audit_log_path=audit_log_path,
+                trace_id=trace_id,
             )
             executions.append(b_retry)
             b_dir = Path(b_retry["output_dir"])
@@ -399,6 +495,8 @@ def execute_plan(
                 assemble_script=assemble_script,
                 library_root=lib,
                 dry_run=False,
+                audit_log_path=audit_log_path,
+                trace_id=trace_id,
             )
             executions.append(c_retry)
             c_dir = Path(c_retry["output_dir"])
@@ -406,6 +504,16 @@ def execute_plan(
             if c_retry["returncode"] != 0:
                 break
             g_res = _run_gate(assemble_script, b_dir, c_dir, dry_run=False)
+            _record_run_event(
+                audit_log_path,
+                trace_id,
+                "gate_evaluated",
+                gate="critic",
+                builder=target_id,
+                critic=ag["id"],
+                passed=bool(g_res["passed"]),
+                attempt=attempt,
+            )
 
         gates.append({
             "builder": target_id,
@@ -423,9 +531,47 @@ def execute_plan(
         "finished_at": dt.datetime.now(tz=dt.timezone.utc).isoformat(),
         "workspace": str(ws),
         "run_dir": str(rdir),
+        "trace_id": trace_id,
+        "audit_log": str(audit_log_path),
         "ledger": str(rdir / "ledger.jsonl"),
         "executions": executions,
         "gates": gates,
     }
     (rdir / "run_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _record_run_event(audit_log_path, trace_id, "run_finished", status=final_status)
     return summary
+
+
+def execute_plan(
+    plan: dict[str, Any],
+    workspace_root: str | Path,
+    run_dir: str | Path,
+    *,
+    dry_run: bool = False,
+    max_retries: int = 1,
+    assemble_script: Path = DEFAULT_ASSEMBLE_SCRIPT,
+    library_root: Path | None = None,
+) -> dict[str, Any]:
+    """Run a plan and retain a failure audit event if execution raises."""
+    trace_id = new_trace_id()
+    audit_log_path = Path(run_dir).resolve() / "audit.log"
+    try:
+        return _execute_plan(
+            plan,
+            workspace_root,
+            run_dir,
+            dry_run=dry_run,
+            max_retries=max_retries,
+            assemble_script=assemble_script,
+            library_root=library_root,
+            _trace_id=trace_id,
+        )
+    except BaseException as exc:
+        _record_run_event(
+            audit_log_path,
+            trace_id,
+            "run_finished",
+            status="interrupted",
+            error_type=type(exc).__name__,
+        )
+        raise

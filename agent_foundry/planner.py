@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import subprocess
 import sys
@@ -12,6 +13,9 @@ from typing import Any
 from .assembler_bridge import DEFAULT_ASSEMBLE_SCRIPT
 from .blueprint import infer_family, normalize_blueprint, slugify
 from .registry import DEFAULT_LIBRARY_ROOT, discover_modules, match_reusable_skill
+from .telemetry import new_trace_id
+
+logger = logging.getLogger("agent_foundry.planner")
 
 SKIP_TREE_DIRS = {
     ".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache",
@@ -521,12 +525,14 @@ def plan_from_intent(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Decompose a natural-language user intent into a verified multi-agent plan."""
     ws = Path(workspace_root).resolve()
+    trace_id = new_trace_id()
     discovered = discover_modules(ws, library_root or DEFAULT_LIBRARY_ROOT)
     available = detect_available_backends(assemble_script)
     tree = inspect_workspace_tree(ws, limit=50)
 
     meta: dict[str, Any] = {
         "planner_mode": "offline",
+        "trace_id": trace_id,
         "available_backends": [p["backend"] for p in available],
         "reused_skills": [s["id"] for s in discovered["skills"]],
     }
@@ -570,6 +576,16 @@ def plan_from_intent(
                         parsed["gear"] = gear
                     healed = _auto_heal_plan(parsed, intent, ws, discovered, available)
                     meta["planner_mode"] = "llm"
+                    logger.info(
+                        "planning completed",
+                        extra={
+                            "event": "planning_completed",
+                            "trace_id": trace_id,
+                            "planner_mode": meta["planner_mode"],
+                            "project_name": healed.get("project_name"),
+                            "agent_count": len(healed.get("agents", [])),
+                        },
+                    )
                     return healed, meta
             meta["llm_fallback_reason"] = (proc.stderr or proc.stdout).strip()[:200]
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -585,4 +601,14 @@ def plan_from_intent(
         include_scout=include_scout,
     )
     normalized, _ = normalize_blueprint(raw_plan)
+    logger.info(
+        "planning completed",
+        extra={
+            "event": "planning_completed",
+            "trace_id": trace_id,
+            "planner_mode": meta["planner_mode"],
+            "project_name": normalized.get("project_name"),
+            "agent_count": len(normalized.get("agents", [])),
+        },
+    )
     return normalized, meta
